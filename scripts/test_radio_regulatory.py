@@ -68,7 +68,7 @@ struct rtl_ax_ap {
  struct ieee80211_hw *hw;void *sta_vif;
  struct {bool fahm_configured,fahm_triggered;} dig;
  struct {int ac_seen[4],sample_ns;} traffic_wmm;
- int dm_tick,offload_work,mesh_sync_work,tx_batch_timer,tx_batch_dispatch,txq_schedule,tx_tail_deadline;
+ int dm_tick,ser_work,ser_active,offload_work,mesh_sync_work,tx_batch_timer,tx_batch_dispatch,txq_schedule,tx_tail_deadline;
  struct rtl_ax_dfs dfs;struct rtl_ax_io io;struct rtl_ax_tx *tx;
  unsigned chip,dfs_domain;bool radar_required,monitor_started,beacon_enabled,ap_started,ra_sampling;
  char power_country[3];int command_mutex,command_lock;

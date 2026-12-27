@@ -453,7 +453,17 @@ static int ni_test_remove(struct rtl_ax_tx *tx)
 	writel(0, tx->ni.vp);
 	readl(tx->ni.vp);
 	ret = rtl_ax_tx_pause(tx);
-	if (ret) return ret;
+	if (ret) {
+		if (!tx->rx || !rtl_ax_rx_halt_error(tx->rx))
+			return ret;
+		if (tx->pe_active) {
+			ret = pe_probe_stop(&tx->pe);
+			if (ret) return ret;
+			tx->pe_active = false;
+		}
+		ret = rtl_ax_rx_pe_pause(tx->rx);
+		if (ret) return ret;
+	}
 	pe_event_release(tx);
 	cancel_work_sync(&tx->ni.ps_work);
 	ret = rtl_ax_rx_pe_rpq_stop(tx->rx);

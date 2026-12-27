@@ -11,8 +11,15 @@ struct ieee80211_hw;
 struct ieee80211_key_conf;
 
 typedef int (*rtl_ax_rx_handler)(void *ctx, const struct rtl_ax_rx_packet *packet);
+typedef void (*rtl_ax_halt_handler)(void *ctx, u32 halt_error);
 struct rtl_ax_rx *rtl_ax_rx_prepare(struct pci_dev *pdev, const struct rtl_ax_io *io,
 				  rtl_ax_rx_handler handler, void *ctx, struct device *rpq_device);
+void rtl_ax_rx_bind_halt(struct rtl_ax_rx *rx, rtl_ax_halt_handler handler, void *ctx);
+u32 rtl_ax_rx_halt_error(const struct rtl_ax_rx *rx);
+void rtl_ax_rx_set_halt(struct rtl_ax_rx *rx, u32 halt_error);
+void rtl_ax_rx_clear_halt(struct rtl_ax_rx *rx);
+void rtl_ax_rx_ser_quiesce(struct rtl_ax_rx *rx);
+int rtl_ax_rx_ser_reset(struct rtl_ax_rx *rx);
 int rtl_ax_rx_pe_rpq_start(struct rtl_ax_rx *rx, void *memory, u32 peer_dma,
  const u32 *program, unsigned int bytes);
 void *rtl_ax_rx_pe_memory(struct rtl_ax_rx *rx);

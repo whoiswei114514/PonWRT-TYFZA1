@@ -29,6 +29,7 @@
 #include "port0.h"
 #include "beacon.h"
 #include "mac-runtime.h"
+#include "ser.h"
 #include "phy.h"
 #include "receive.h"
 #include "rx.h"
@@ -158,6 +159,10 @@ struct rtl_ax_ap {
 	struct wiphy_delayed_work mesh_sync_work;
 	s64 mesh_tsf_remainder;
 	struct wiphy_work offload_work;
+	struct wiphy_work ser_work;
+	atomic_t ser_active;
+	u64 ser_l1_attempts, ser_l1_recovered, ser_l1_failed;
+	int ser_last_result;
 	bool offload_retry;
 	struct wiphy_work ra_update_work;
 	DECLARE_BITMAP(ra_pending, 128);
@@ -587,6 +592,10 @@ static int rtl_ax_command_flags(struct rtl_ax_ap *radio, unsigned int buffer_cla
 	int length, ret;
 
 	mutex_lock(&radio->command_mutex);
+	if (radio->rx && rtl_ax_rx_halt_error(radio->rx)) {
+		ret = -EHOSTDOWN;
+		goto unlock;
+	}
 	sequence = radio->command_sequence;
 	slot = buffer_class * RTL_AX_H2C_CLASS_BUFFERS + radio->h2c_available[buffer_class];
 	length = rtl_ax_command_packet(radio->h2c_packet + slot * RTL_AX_H2C_BUFFER_BYTES,
@@ -1041,6 +1050,19 @@ static void rtl_ax_ring_free(struct rtl_ax_ap *radio)
 	radio->h2c_packet = radio->h2c_ring = NULL;
 }
 
+static void rtl_ax_ser_schedule(void *ctx, u32 halt_error)
+{
+	struct rtl_ax_ap *radio = ctx;
+	struct ieee80211_hw *hw = READ_ONCE(radio->hw);
+
+	if (!rtl_ax_ser_is_l1_dmac(halt_error) || !hw ||
+	    !READ_ONCE(radio->monitor_started))
+		return;
+	if (atomic_cmpxchg(&radio->ser_active, 0, 1))
+		return;
+	wiphy_work_queue(hw->wiphy, &radio->ser_work);
+}
+
 static int rtl_ax_ring_prepare(struct rtl_ax_ap *radio)
 {
 	int ret;
@@ -1073,6 +1095,7 @@ static int rtl_ax_ring_prepare(struct rtl_ax_ap *radio)
 		return ret;
 	}
 	rtl_ax_tx_bind_rx(radio->tx, radio->rx);
+	rtl_ax_rx_bind_halt(radio->rx, rtl_ax_ser_schedule, radio);
 	return 0;
 }
 
@@ -1220,7 +1243,7 @@ static ssize_t radio_state_show(struct device *dev,
 		"cmac_registers=%s trx_registers=%s phy_inputs=%s "
 		"features=%s done_acks=%llu bb_base=%s radio_base=%s "
 		"phy_configuration=%s radio_passes=%u,%u "
-		"bb_dm_ic=%s AP_role_stage=%u mac80211=%s\n",
+		"bb_dm_ic=%s AP_role_stage=%u mac80211=%s ser_l1=%llu/%llu/%llu ser_last=%d\n",
 		radio->chip, radio->identity.hardware_cv, radio->identity.cv,
 		radio->identity.factory, radio->identity.adie, radio->powered ? "on" : "off",
 		radio->calibration.tag, radio->calibration.process,
@@ -1240,7 +1263,9 @@ static ssize_t radio_state_show(struct device *dev,
 		radio->fem_ready ? "base-and-FEM" : "pending",
 		radio->radio_passes[0], radio->radio_passes[1],
 		radio->bb_dm.ic_ready ? "applied" : "pending", radio->role_stage,
-		radio->hw ? "AP-and-monitor" : "pending");
+		radio->hw ? "AP-and-monitor" : "pending",
+		radio->ser_l1_attempts, radio->ser_l1_recovered, radio->ser_l1_failed,
+		radio->ser_last_result);
 }
 static DEVICE_ATTR_RO(radio_state);
 
