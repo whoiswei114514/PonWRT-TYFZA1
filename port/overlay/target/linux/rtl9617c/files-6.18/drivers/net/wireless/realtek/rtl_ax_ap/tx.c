@@ -1672,3 +1672,233 @@ int rtl_ax_tx_status(struct rtl_ax_tx *tx, char *out, size_t capacity)
 }
 
 #include "ni-test.h"
+
+static int rtl_ax_tx_ser_drain_uplink(struct rtl_ax_tx *tx)
+{
+	u8 *mailbox;
+	u32 write, read, status;
+	int ret;
+
+	if (!tx->ni.uplink_memory || !tx->ni.vp || !tx->rx)
+		return 0;
+	mailbox = rtl_ax_rx_pe_memory(tx->rx) + PE_PROBE_MAILBOX;
+	write = get_unaligned_le32(mailbox + 90 * 4) & RTL_AX_NI_TX_MASK;
+	ret = readl_poll_timeout(tx->ni.vp + 0x1c, status,
+				 (status & RTL_AX_NI_TX_MASK) == write, 10, 100000);
+	if (ret)
+		return ret;
+	read = get_unaligned_le32(mailbox + 91 * 4);
+	read += (write - read) & RTL_AX_NI_TX_MASK;
+	put_unaligned_le32(read, mailbox + 91 * 4);
+	dma_wmb();
+	return 0;
+}
+
+static int rtl_ax_tx_ser_reclaim_ni_owners(struct rtl_ax_tx *tx,
+					   unsigned int *recycled_out)
+{
+	unsigned int i, total = 0;
+	u32 status;
+	int ret;
+
+	*recycled_out = 0;
+	if (!tx->ni.active || !tx->ni.regs)
+		return 0;
+	for (i = 0; i < RTL_AX_NI_OWNER_SLOTS; i++) {
+		u32 address = get_unaligned_le32(tx->pe.memory + RTL_AX_NI_OWNERS + i * 8);
+
+		while (address) {
+			u32 next;
+
+			dma_sync_single_for_cpu(tx->dma_device, address, 4, DMA_FROM_DEVICE);
+			next = get_unaligned_le32(phys_to_virt(address));
+			ret = readl_poll_timeout(tx->ni.regs + (0x6368 + tx->ni.cpu * 8),
+						 status, status & BIT(31), 1, 100000);
+			if (ret)
+				return ret;
+			writel(address | tx->ni.eq, tx->ni.regs + (0x636c + tx->ni.cpu * 8));
+			put_unaligned_le32(next, tx->pe.memory + RTL_AX_NI_OWNERS + i * 8);
+			address = next;
+			total++;
+		}
+		put_unaligned_le32(0, tx->pe.memory + RTL_AX_NI_OWNERS + i * 8 + 4);
+	}
+	put_unaligned_le32(get_unaligned_le32(tx->pe.memory + PE_PROBE_MAILBOX + 116) + total,
+			   tx->pe.memory + PE_PROBE_MAILBOX + 116);
+	put_unaligned_le32(0, tx->pe.memory + PE_PROBE_MAILBOX + 120);
+	put_unaligned_le32(0, tx->pe.memory + PE_PROBE_MAILBOX + 180);
+	put_unaligned_le32(0, tx->pe.memory + PE_PROBE_MAILBOX + 184);
+	put_unaligned_le32(0, tx->pe.memory + PE_PROBE_MAILBOX + 188);
+	tx->ni_rpq_producer = 0;
+	memset(tx->pe.memory + RTL_AX_TX_NI_AC_PENDING, 0, 128 * 4 * sizeof(u32));
+	/* Keep NI_TID_PENDING (0x18000) aligned with unsent NI_TID_QUEUED (0x13000). */
+	memcpy(tx->pe.memory + 0x18000, tx->pe.memory + 0x13000, 128 * 8 * sizeof(u32));
+	ni_ps_retire(tx);
+	dma_wmb();
+	*recycled_out = total;
+	return 0;
+}
+
+void rtl_ax_tx_ser_stop(struct rtl_ax_tx *tx)
+{
+	const struct rtl_ax_io *io = tx->io;
+	struct ieee80211_hw *hw;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	tx->queues_paused = true;
+	tx->running = false;
+	hw = tx->hw;
+	if (hw)
+		ieee80211_stop_queues(hw);
+	spin_unlock_irqrestore(&tx->lock, flags);
+	if (hw)
+		synchronize_net();
+	spin_lock_irqsave(&tx->lock, flags);
+	if (!tx->paused) {
+		if (!tx->dfs_blocked)
+			tx->scheduler_saved = io->read32(io->ctx, 0xc398) & 0x3ffff;
+		tx->paused = true;
+	}
+	rtl_ax_update32(io, 0xc398, 0x3ffff, 0);
+	rtl_ax_update32(io, 0x1010, 0, RTL_AX_TX_STOP_MASK);
+	spin_unlock_irqrestore(&tx->lock, flags);
+}
+
+int rtl_ax_tx_ser_quiesce(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
+			  struct rtl_ax_tx_ser_state *state)
+{
+	unsigned long flags;
+	unsigned int id, i;
+	int ret;
+
+	memset(state, 0, sizeof(*state));
+	cancel_delayed_work_sync(&tx->credit_poll);
+	cancel_work_sync(&tx->ni.ps_work);
+	if (tx->pe_active) {
+		ret = pe_probe_stop(&tx->pe);
+		if (ret)
+			return ret;
+		state->pe_was_active = true;
+		tx->pe_active = false;
+	}
+	ret = rtl_ax_rx_pe_pause(tx->rx);
+	if (ret)
+		return ret;
+	ret = rtl_ax_tx_ser_drain_uplink(tx);
+	if (ret)
+		return ret;
+	for (;;) {
+		struct rtl_ax_tx_slot slot;
+
+		spin_lock_irqsave(&tx->lock, flags);
+		id = find_first_bit(tx->pending, RTL_AX_TX_ENTRIES);
+		if (id >= RTL_AX_TX_ENTRIES) {
+			tx->queues_stopped = false;
+			spin_unlock_irqrestore(&tx->lock, flags);
+			break;
+		}
+		slot = tx->slots[id];
+		if (slot.quota_counted) {
+			tx->ac_pending[slot.macid][slot.ring]--;
+			put_unaligned_le32(tx->ac_pending[slot.macid][slot.ring],
+					   tx->pe.memory + RTL_AX_TX_ARM_AC_PENDING +
+					   (slot.macid * 4 + slot.ring) * 4);
+		}
+		tx->slots[id].skb = NULL;
+		__clear_bit(id, tx->pending);
+		tx->occupied--;
+		spin_unlock_irqrestore(&tx->lock, flags);
+		if (slot.skb) {
+			rtl_ax_tx_unmap(tx, &slot);
+			ieee80211_free_txskb(hw, slot.skb);
+			state->reclaimed_arm++;
+		}
+	}
+	wake_up_all(&tx->key_flush_wait);
+	ret = rtl_ax_tx_ser_reclaim_ni_owners(tx, &state->reclaimed_ni);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&tx->lock, flags);
+	memset(tx->producer, 0, sizeof(tx->producer));
+	memset(tx->wd_producer, 0, sizeof(tx->wd_producer));
+	tx->pe_producer = 0;
+	tx->pe_consumer_cached = 0;
+	spin_unlock_irqrestore(&tx->lock, flags);
+	memset(tx->ring, 0, RTL_AX_TX_RINGS * RTL_AX_TX_ENTRIES * 8);
+	memset(tx->pages, 0, RTL_AX_TX_WD_PAGES * RTL_AX_TX_WP_BYTES);
+	if (state->pe_was_active) {
+		u8 *mailbox = tx->pe.memory + PE_PROBE_MAILBOX;
+
+		put_unaligned_le32(0, mailbox + 32);
+		put_unaligned_le32(0, mailbox + 36);
+		for (i = 0; i < RTL_AX_TX_RINGS; i++) {
+			put_unaligned_le32(0, mailbox + 128 + i * 4);
+			put_unaligned_le32(0, mailbox + (197 + i) * 4);
+			put_unaligned_le32(0, mailbox + (RTL_AX_TX_WD_NEXT + i) * 4);
+		}
+		put_unaligned_le32(0, mailbox + 280);
+		put_unaligned_le32(0, mailbox + 284);
+		put_unaligned_le32(0, mailbox + 292);
+		put_unaligned_le32(0, mailbox + 296);
+		put_unaligned_le32(0, mailbox + RTL_AX_TX_PUBLISH_WRITE * 4);
+		put_unaligned_le32(0, mailbox + RTL_AX_TX_PUBLISH_READ * 4);
+		memset(tx->pe.memory + RTL_AX_WP_TAG_MAP, 0,
+		       RTL_AX_TX_RINGS * RTL_AX_WP_TAG_STRIDE * sizeof(u32));
+		rtl_ax_tx_ownership_init(tx->pe.memory, tx->pe.slot ? 1024 : 2048);
+		dma_wmb();
+	}
+	return 0;
+}
+
+int rtl_ax_tx_ser_reset_rings(struct rtl_ax_tx *tx)
+{
+	const struct rtl_ax_io *io = tx->io;
+	unsigned int ring;
+	u32 last;
+	int ret;
+
+	rtl_ax_update32(io, 0x1010, 0, RTL_AX_TX_STOP_MASK);
+	ret = io->poll32(io->ctx, 0x101c, RTL_AX_TX_STOP_MASK, 0, 10, 100000, &last);
+	if (ret)
+		return ret;
+	rtl_ax_update32(io, 0x1014, 0, GENMASK(3, 0) | BIT(8) | BIT(9));
+	for (ring = 0; ring < RTL_AX_TX_RINGS; ring++) {
+		unsigned int channel = rtl_ax_tx_channels[ring];
+
+		ret = io->poll32(io->ctx, rtl_ax_tx_indices[ring], 0x3ff03ff, 0, 10, 100000, &last);
+		if (ret)
+			return ret;
+		io->write32(io->ctx, 0x1230 + channel * 8,
+			lower_32_bits(tx->ring_dma + ring * RTL_AX_TX_ENTRIES * 8) | 0x80000000U);
+		io->write32(io->ctx, 0x1234 + channel * 8, 0);
+		rtl_ax_update16(io, 0x1024 + channel * 2, 0x3ff, RTL_AX_TX_ENTRIES);
+		rtl_ax_update32(io, 0x1300 + channel * 4, 0x3f3f3f,
+			channel * 5 | 5U << 8 | (channel < 8 ? 2U : 1U) << 16);
+	}
+	return 0;
+}
+
+int rtl_ax_tx_ser_resume(struct rtl_ax_tx *tx, const struct rtl_ax_tx_ser_state *state)
+{
+	u32 acknowledged;
+	int ret;
+
+	if (!state->pe_was_active)
+		return 0;
+	tx->pe_command = (tx->pe_command + 2) & ~1U;
+	if (!tx->pe_command)
+		tx->pe_command = 2;
+	put_unaligned_le32(tx->pe_command, tx->pe.memory + PE_PROBE_MAILBOX + 12);
+	put_unaligned_le32(0, tx->pe.memory + PE_PROBE_MAILBOX);
+	dma_wmb();
+	ret = pe_probe_start(&tx->pe, pe_tx_program, sizeof(pe_tx_program));
+	if (ret)
+		return ret;
+	ret = read_poll_timeout(get_unaligned_le32, acknowledged,
+				acknowledged == tx->pe_command,
+				10, 100000, false, tx->pe.memory + PE_PROBE_MAILBOX + 16);
+	if (!ret)
+		tx->pe_active = true;
+	return ret;
+}

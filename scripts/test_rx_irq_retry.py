@@ -48,6 +48,7 @@ struct rtl_ax_rx {
  bool running,rpq_transfer,rpq_owned;void *rpq_memory;struct {u8 *memory;} pe;
  struct delayed_work work;unsigned irq_lock;const struct rtl_ax_io *io;
  u32 irq_mask,halt_error;struct {unsigned unavailable;} queues[2];unsigned interrupts;
+ void (*halt_handler)(void *, u32);void *halt_ctx;
 };
 static u32 registers[0x4000/4];
 static struct rtl_ax_rx *active;

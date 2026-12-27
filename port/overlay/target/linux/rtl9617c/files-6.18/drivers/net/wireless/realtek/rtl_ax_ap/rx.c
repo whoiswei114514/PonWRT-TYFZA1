@@ -75,6 +75,8 @@ struct rtl_ax_rx {
 	u32 dfs_epoch[4];
 	rtl_ax_rx_handler handler;
 	void *handler_ctx;
+	rtl_ax_halt_handler halt_handler;
+	void *halt_ctx;
 	struct delayed_work work;
 	spinlock_t irq_lock;
 	bool running, irq_requested, vectors;
@@ -726,7 +728,14 @@ static irqreturn_t rtl_ax_rx_interrupt(int irq, void *context)
 			rx->halt_error, io->read32(io->ctx, 0x8524), io->read32(io->ctx, 0x8808),
 			io->read32(io->ctx, 0x8c3c), io->read32(io->ctx, 0x903c),
 			io->read32(io->ctx, 0x1058), io->read32(io->ctx, 0x107c));
+		if (rx->halt_error == 0x00001000U) {
+			/* Ack M1 valid bit and mask HALT_C2H until SER re-arms it. */
+			io->write32(io->ctx, 0x0164, 0);
+			io->write32(io->ctx, 0x01a0, 0);
+		}
 		io->write32(io->ctx, 0x01a4, halt);
+		if (rx->halt_handler)
+			rx->halt_handler(rx->halt_ctx, rx->halt_error);
 	}
 	if (pending & BIT(19)) rx->queues[0].unavailable++;
 	if (pending & BIT(20)) rx->queues[1].unavailable++;
@@ -955,6 +964,134 @@ u32 rtl_ax_rx_traffic_bytes(struct rtl_ax_rx *rx)
 	 * across detach/reattach, so include it even while ARM owns RXQ. */
 	return (u32)READ_ONCE(rx->queues[0].data_bytes) +
 		get_unaligned_le32(rx->pe.memory + 0x2184);
+}
+
+void rtl_ax_rx_bind_halt(struct rtl_ax_rx *rx, rtl_ax_halt_handler handler, void *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rx->irq_lock, flags);
+	rx->halt_handler = handler;
+	rx->halt_ctx = ctx;
+	spin_unlock_irqrestore(&rx->irq_lock, flags);
+}
+
+u32 rtl_ax_rx_halt_error(const struct rtl_ax_rx *rx)
+{
+	return READ_ONCE(rx->halt_error);
+}
+
+void rtl_ax_rx_set_halt(struct rtl_ax_rx *rx, u32 halt_error)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rx->irq_lock, flags);
+	WRITE_ONCE(rx->halt_error, halt_error);
+	spin_unlock_irqrestore(&rx->irq_lock, flags);
+}
+
+void rtl_ax_rx_clear_halt(struct rtl_ax_rx *rx)
+{
+	rtl_ax_rx_set_halt(rx, 0);
+}
+
+/* Called with PE0 paused, PE1 detached, and NI uplink VP drained into
+ * PE0 mailbox[91]. Returns every finished or unprocessed RXQ payload back
+ * to the idle pool while retaining at most two NI tail buffers. */
+void rtl_ax_rx_ser_quiesce(struct rtl_ax_rx *rx)
+{
+	u8 *memory, *mailbox;
+	u32 read, write, ni_read;
+
+	if (!rx || !rx->rpq_owned || !rx->pe.memory)
+		return;
+	memory = rx->pe.memory;
+	mailbox = memory + 0x2000;
+	rtl_ax_rx_tail_recycle(rx);
+	read = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_READ * 4);
+	write = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_WRITE * 4);
+	ni_read = get_unaligned_le32(mailbox + 364);
+	while (read != write) {
+		u32 owner = get_unaligned_le32(memory + RTL_AX_RX_WORK_STATUS + read * 4);
+		u32 id = get_unaligned_le32(memory + RTL_AX_RX_WORK_IDS + read * 4) & ~RTL_AX_RX_WORK_OLD;
+
+		if ((owner & BIT(31)) &&
+		    (s32)((ni_read - (owner & 0x7fffffff) - 2) << 1) < 0) {
+			unsigned int i = !get_unaligned_le32(memory + RTL_AX_RX_NI_TAIL) ? 0 :
+				!get_unaligned_le32(memory + RTL_AX_RX_NI_TAIL + 8) ? 1 : 2;
+			if (i < 2) {
+				put_unaligned_le32(id + 1, memory + RTL_AX_RX_NI_TAIL + i * 8);
+				put_unaligned_le32(owner & 0x7fffffff, memory + RTL_AX_RX_NI_TAIL + i * 8 + 4);
+			} else {
+				rtl_ax_rx_idle_put(rx, id);
+			}
+		} else {
+			rtl_ax_rx_idle_put(rx, id);
+		}
+		put_unaligned_le32(0, memory + RTL_AX_RX_WORK_STATUS + read * 4);
+		read = (read + 1) & 255;
+	}
+	put_unaligned_le32(0, mailbox + RTL_AX_RX_WORK_WRITE * 4);
+	put_unaligned_le32(0, mailbox + RTL_AX_RX_WORK_PROCESS * 4);
+	put_unaligned_le32(0, mailbox + RTL_AX_RX_WORK_READ * 4);
+	put_unaligned_le32(0, mailbox + 376);
+	put_unaligned_le32(0, mailbox + 380);
+	put_unaligned_le32(0, mailbox + RTL_AX_RX_ARM_BARRIER * 4);
+	memset(memory + RTL_AX_RX_REORDER_SEARCH, 0, 12);
+	dma_wmb();
+}
+
+int rtl_ax_rx_ser_reset(struct rtl_ax_rx *rx)
+{
+	unsigned int slot;
+
+	memset(rx->queues[1].buffers, 0, RTL_AX_RX_ENTRIES * rx->queues[1].buffer_bytes);
+	memset(rx->pe_forward, 0, RTL_AX_RX_ENTRIES * RTL_AX_RPQ_BUFFER_BYTES);
+	for (slot = 0; slot < RTL_AX_RX_ENTRIES; slot++) {
+		unsigned int id = rx->rpq_owned ?
+			get_unaligned_le32(rx->pe.memory + RTL_AX_RX_SLOT_MAP + slot * 4) :
+			rx->queues[0].slot_ids[slot];
+		struct rtl_ax_rx_buffer payload;
+
+		rx->queues[0].slot_ids[slot] = id;
+		payload = rx->queues[0].payloads[id];
+		WRITE_ONCE(*(__le32 *)payload.data, 0);
+		dma_sync_single_for_device(rx->pe_device, payload.dma,
+			rx->queues[0].buffer_bytes, DMA_BIDIRECTIONAL);
+		rtl_ax_rxbd(rx->queues[0].descriptors + slot * 8,
+			lower_32_bits(payload.dma), rx->queues[0].buffer_bytes);
+		rtl_ax_rxbd(rx->queues[1].descriptors + slot * 8,
+			lower_32_bits(rx->queues[1].buffer_dma + slot * rx->queues[1].buffer_bytes),
+			rx->queues[1].buffer_bytes);
+	}
+	dma_sync_single_for_device(rx->pe_device, rx->queues[1].buffer_dma,
+		RTL_AX_RX_ENTRIES * rx->queues[1].buffer_bytes, DMA_BIDIRECTIONAL);
+	rx->queues[0].consumer = 0;
+	rx->queues[0].tag = 0;
+	rx->queues[1].consumer = 0;
+	rx->queues[1].tag = 0;
+	memset(rx->dfs_epoch, 0, sizeof(rx->dfs_epoch));
+	if (rx->rpq_owned && rx->pe.memory && rx->rpq_memory) {
+		u8 *mailbox = rx->pe.memory + 0x2000;
+		u8 *tx_mailbox = rx->rpq_memory + 0x2000;
+
+		put_unaligned_le32(0, mailbox + 324);
+		put_unaligned_le32(0, mailbox + 328);
+		put_unaligned_le32(0, mailbox + 332);
+		put_unaligned_le32(0, mailbox + 336);
+		put_unaligned_le32(0, mailbox + RTL_AX_RX_HW_PRODUCER * 4);
+		put_unaligned_le32(0, mailbox + RTL_AX_PE_DFS_EPOCH * 4);
+		put_unaligned_le32(0, mailbox + (RTL_AX_PE_DFS_EPOCH + 1) * 4);
+		put_unaligned_le32(0, tx_mailbox + 280);
+		put_unaligned_le32(0, tx_mailbox + 284);
+		put_unaligned_le32(0, tx_mailbox + 292);
+		put_unaligned_le32(0, tx_mailbox + 296);
+		put_unaligned_le32(0, tx_mailbox + (RTL_AX_PE_DFS_EPOCH + 1) * 4);
+	}
+	dma_wmb();
+	return rtl_ax_rx_configure(rx->io,
+		lower_32_bits(rx->queues[0].descriptor_dma),
+		lower_32_bits(rx->queues[1].descriptor_dma));
 }
 
 int rtl_ax_rx_status(struct rtl_ax_rx *rx, char *out, size_t capacity)

@@ -171,6 +171,8 @@ static void rtl_ax_monitor_stop(struct ieee80211_hw *hw, bool suspend)
 	int ret;
 
 	WRITE_ONCE(radio->monitor_started, false);
+	wiphy_work_cancel(hw->wiphy, &radio->ser_work);
+	atomic_set(&radio->ser_active, 0);
 	wiphy_work_cancel(hw->wiphy, &radio->offload_work);
 	wiphy_delayed_work_cancel(hw->wiphy, &radio->cleanup_work);
 	wiphy_delayed_work_cancel(hw->wiphy, &radio->ra_work);
@@ -2663,6 +2665,132 @@ static void rtl_ax_regulatory_notify(struct wiphy *wiphy, struct regulatory_requ
 	mutex_unlock(&radio->command_mutex);
 }
 
+static void rtl_ax_ser_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct rtl_ax_ap *radio = container_of(work, struct rtl_ax_ap, ser_work);
+	struct rtl_ax_tx_ser_state tx_state = {};
+	unsigned int observed = 0, last = 0;
+	bool beacon_was_enabled;
+	unsigned long flags;
+	u32 halt;
+	int ret;
+
+	if (!READ_ONCE(radio->monitor_started)) {
+		atomic_set(&radio->ser_active, 0);
+		return;
+	}
+	halt = rtl_ax_rx_halt_error(radio->rx);
+	if (!rtl_ax_ser_is_l1_dmac(halt)) {
+		atomic_set(&radio->ser_active, 0);
+		return;
+	}
+	radio->ser_l1_attempts++;
+	dev_warn(&radio->pdev->dev,
+		 "SER L1 recovery started (attempt=%llu halt=%08x DMAC=%08x CMAC=%08x)\n",
+		 radio->ser_l1_attempts, halt,
+		 radio->io.read32(radio->io.ctx, 0x8524),
+		 radio->io.read32(radio->io.ctx, 0xc164));
+	mutex_lock(&radio->command_mutex);
+	beacon_was_enabled = radio->beacon_enabled;
+	rtl_ax_tx_ser_stop(radio->tx);
+	hrtimer_cancel(&radio->tx_batch_timer);
+	cancel_work_sync(&radio->tx_batch_dispatch);
+	tasklet_kill(&radio->tx_tasklet);
+	atomic_set(&radio->txq_schedule, 0);
+	radio->tx_tail_deadline = 0;
+	rtl_ax_update32(&radio->io, 0xc400, BIT(12), 0);
+	radio->beacon_enabled = false;
+	rtl_ax_rx_close(radio->rx);
+	ret = rtl_ax_tx_ser_quiesce(radio->tx, radio->hw, &tx_state);
+	if (ret)
+		goto failed;
+	rtl_ax_rx_ser_quiesce(radio->rx);
+	rtl_ax_hci_pause(&radio->io);
+	if (radio->io.poll32(radio->io.ctx, 0x101c, RTL_AX_TX_STOP_MASK, 0, 50, 50000, &last))
+		dev_warn(&radio->pdev->dev, "SER L1: TX HCI busy before M2 (101c=%08x)\n", last);
+	if (radio->io.poll32(radio->io.ctx, 0x1208, 3, 0, 50, 50000, &last))
+		dev_warn(&radio->pdev->dev, "SER L1: RX HCI busy before M2 (1208=%08x)\n", last);
+	/* M2 -> M3: ask WCPU to disable DMAC and wait for acknowledgement. */
+	ret = rtl_ax_ser_send_h2c(&radio->io, RTL_AX_ERR_L1_DISABLE_EN);
+	if (ret)
+		goto failed;
+	ret = rtl_ax_ser_wait_c2h(&radio->io, RTL_AX_ERR_L1_RESET_DISABLE_DMAC_DONE,
+				  &observed, RTL_AX_SER_WAIT_TIMEOUT_US);
+	if (ret)
+		goto failed;
+	/* Reset TXBD, H2C and RXQ/RPQ rings while WCPU holds DMAC in reset. */
+	ret = rtl_ax_tx_ser_reset_rings(radio->tx);
+	if (ret)
+		goto failed;
+	memset(radio->h2c_ring, 0, RTL_AX_H2C_ENTRIES * 8);
+	radio->h2c_producer = 0;
+	memset(radio->h2c_available, 0, sizeof(radio->h2c_available));
+	dma_wmb();
+	ret = rtl_ax_h2c_ring_configure(&radio->io, lower_32_bits(radio->h2c_ring_dma));
+	if (ret)
+		goto failed;
+	ret = rtl_ax_rx_ser_reset(radio->rx);
+	if (ret)
+		goto failed;
+	pci_set_master(radio->pdev);
+	rtl_ax_update32(&radio->io, RTL_AX_HAXI_STOP2, 3, 0);
+	rtl_ax_h2c_start(&radio->io);
+	rtl_ax_update32(&radio->io, RTL_AX_HAXI_CONFIG, RTL_AX_BIT(17), RTL_AX_BIT(15));
+	/* M4 -> M5: ask WCPU to resume DMAC and wait for recovery done. */
+	ret = rtl_ax_ser_send_h2c(&radio->io, RTL_AX_ERR_L1_RCVY_EN);
+	if (ret)
+		goto failed;
+	ret = rtl_ax_ser_wait_c2h(&radio->io, RTL_AX_ERR_L1_RESET_RECOVERY_DONE,
+				  &observed, RTL_AX_SER_WAIT_TIMEOUT_US);
+	if (ret)
+		goto failed;
+	rtl_ax_ser_rearm_imr(&radio->io);
+	ret = rtl_ax_tx_ser_resume(radio->tx, &tx_state);
+	if (ret)
+		goto failed;
+	rtl_ax_rx_clear_halt(radio->rx);
+	rtl_ax_rx_open(radio->rx);
+	rtl_ax_tx_open(radio->tx);
+	mutex_unlock(&radio->command_mutex);
+	if (radio->ap_started && radio->ap_vif) {
+		ret = rtl_ax_ap_template(radio->hw, radio->ap_vif, &radio->ap_vif->bss_conf);
+		if (!ret && beacon_was_enabled) {
+			spin_lock_irqsave(&radio->command_lock, flags);
+			if (!radio->dfs.in_cac && !radio->dfs.detected && !radio->dfs.error) {
+				rtl_ax_update32(&radio->io, 0xc400, 0, BIT(12));
+				radio->beacon_enabled = true;
+			}
+			spin_unlock_irqrestore(&radio->command_lock, flags);
+		}
+		if (ret) {
+			radio->ser_l1_failed++;
+			radio->ser_last_result = ret;
+			dev_err(&radio->pdev->dev,
+				"SER L1 beacon template restore failed: %d\n", ret);
+			atomic_set(&radio->ser_active, 0);
+			return;
+		}
+	}
+	radio->ser_l1_recovered++;
+	radio->ser_last_result = 0;
+	dev_info(&radio->pdev->dev,
+		 "SER L1 recovery succeeded (reclaimed ARM=%u NI=%u recovered=%llu/%llu)\n",
+		 tx_state.reclaimed_arm, tx_state.reclaimed_ni,
+		 radio->ser_l1_recovered, radio->ser_l1_attempts);
+	atomic_set(&radio->ser_active, 0);
+	return;
+failed:
+	if (observed == RTL_AX_ERR_L1_PROMOTE_TO_L2)
+		rtl_ax_rx_set_halt(radio->rx, observed);
+	radio->ser_l1_failed++;
+	radio->ser_last_result = ret;
+	mutex_unlock(&radio->command_mutex);
+	dev_err(&radio->pdev->dev,
+		"SER L1 recovery failed: %d (observed=%08x attempts=%llu failed=%llu)\n",
+		ret, observed, radio->ser_l1_attempts, radio->ser_l1_failed);
+	atomic_set(&radio->ser_active, 0);
+}
+
 static int rtl_ax_monitor_register(struct rtl_ax_ap *radio)
 {
 	static const u32 ciphers[] = {
@@ -2821,6 +2949,8 @@ static int rtl_ax_monitor_register(struct rtl_ax_ap *radio)
 	wiphy_work_init(&radio->beacon_work, rtl_ax_tim_work);
 	wiphy_delayed_work_init(&radio->mesh_sync_work, rtl_ax_mesh_sync_work);
 	wiphy_work_init(&radio->offload_work, rtl_ax_offload_work);
+	atomic_set(&radio->ser_active, 0);
+	wiphy_work_init(&radio->ser_work, rtl_ax_ser_work);
 	wiphy_work_init(&radio->ra_update_work, rtl_ax_ra_update_work);
 	rtl_ax_tx_bind_ready(radio->tx, rtl_ax_offload_ready, radio);
 	atomic_set(&radio->txq_schedule, 0);

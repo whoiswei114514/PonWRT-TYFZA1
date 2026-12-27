@@ -22,7 +22,20 @@ void rtl_ax_tx_bind_ready(struct rtl_ax_tx *tx, void (*ready)(void *), void *con
 int rtl_ax_tx_ni_peer(struct rtl_ax_tx *tx, struct net_device *netdev, unsigned int macid);
 int rtl_ax_tx_ni_cleanup(struct rtl_ax_tx *tx);
 int rtl_ax_tx_free(struct rtl_ax_tx *tx, struct ieee80211_hw *hw);
+#ifndef RTL_AX_TX_STOP_MASK
+#define RTL_AX_TX_STOP_MASK (GENMASK(11, 8) | BIT(16) | BIT(17))
+#endif
+struct rtl_ax_tx_ser_state {
+	bool pe_was_active;
+	unsigned int reclaimed_arm;
+	unsigned int reclaimed_ni;
+};
 int rtl_ax_tx_pause(struct rtl_ax_tx *tx);
+void rtl_ax_tx_ser_stop(struct rtl_ax_tx *tx);
+int rtl_ax_tx_ser_quiesce(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
+			  struct rtl_ax_tx_ser_state *state);
+int rtl_ax_tx_ser_reset_rings(struct rtl_ax_tx *tx);
+int rtl_ax_tx_ser_resume(struct rtl_ax_tx *tx, const struct rtl_ax_tx_ser_state *state);
 bool rtl_ax_tx_running(const struct rtl_ax_tx *tx);
 void rtl_ax_tx_open(struct rtl_ax_tx *tx);
 void rtl_ax_tx_dfs_block(struct rtl_ax_tx *tx, bool blocked);
